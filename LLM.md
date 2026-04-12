@@ -188,14 +188,28 @@ print(f"final_metric={metric:.6f}")
 
 That gives the agent a stable interface.
 
-## Example adaptation: Titanic dataset
+## Current instantiation: RKSI temperature upside prediction
 
-The Titanic problem is a good example because it is small, structured, and easy to score.
-It is typically framed as:
+This repo is currently adapted for **probabilistic temperature forecasting** to
+find edges in prediction markets (specifically Polymarket) that bet on the
+daily maximum temperature at Seoul Incheon Airport (RKSI).
 
-- **input**: passenger features
-- **target**: `Survived` (0 or 1)
-- **task**: binary classification
+### Problem framing
+
+At an anchor timestamp during the day (06:00–18:00 UTC) we know:
+
+- The latest live temperature at RKSI and nearby stations.
+- The KMA LDPS numerical weather prediction for the rest of the day.
+
+The **target** is `remaining_upside = daily_max_temp − latest_obs_temp` (°C).
+
+This is a **zero-inflated non-negative continuous** quantity:
+- It is exactly zero when the day's peak has already passed.
+- It follows a Weibull-like tail when the peak is still ahead.
+
+The model must produce a **calibrated probability distribution** (not just a
+point estimate), so the agent can compute the probability that the final
+max will exceed any given threshold — directly comparable to market prices.
 
 ### What changes conceptually
 
@@ -205,123 +219,87 @@ In the original repo:
 - model = GPT
 - metric = `val_bpb`
 
-For Titanic:
+For RKSI upside:
 
-- dataset = tabular passenger data
-- model = tabular classifier
-- metric = validation log loss, AUROC, F1, or accuracy
+- dataset = tabular anchor-snapshot rows built from weather CSVs
+- model = Zero-Inflated Weibull neural net (three output heads)
+- metric = `val_nll` (validation negative log-likelihood, lower is better)
 
-### Best first version for Titanic
+### Model architecture
 
-A strong first autonomous-research version would likely use a simple tabular baseline, not a giant neural net.
-Examples:
+The `ZeroInflatedWeibullNet` has:
+- A shared trunk (MLP with SiLU activations)
+- Three output heads: `zero_logit` (prob of zero), `log_shape`, `log_scale`
 
-- logistic regression
-- gradient boosted trees
-- small MLP
-- random forest
+The NLL loss combines:
+- log P(zero) for zero observations
+- Weibull log-pdf for positive observations
 
-For a repo inspired by `autoresearch`, a **small MLP** is a reasonable first choice if you want to keep the spirit of “train.py owns the model and training loop.”
+### Example mapping from original repo to RKSI upside
 
-### Suggested support code for Titanic in `prepare.py`
-
-`prepare.py` could be rewritten to:
-
-- load Titanic CSV files
-- split train/validation once using a fixed seed
-- impute missing values (`Age`, `Fare`, `Embarked`)
-- encode categorical features (`Sex`, `Embarked`, maybe `Pclass` as categorical)
-- normalize numeric columns
-- expose tensors / dataloaders
-- expose one validation helper that returns a metric
-
-### Suggested editable code in `train.py`
-
-`train.py` would then become the single file the agent edits, including:
-
-- feature selection choices
-- hidden layer width/depth
-- dropout
-- learning rate
-- weight decay
-- batch size
-- number of epochs or time budget
-- class weighting
-- loss function details
-
-### Good optimization target for Titanic
-
-For Titanic, the best primary metric is often one of:
-
-- **log loss** if you want calibrated probability quality
-- **AUROC** if ranking quality matters
-- **accuracy** if you want the simplest leaderboard-style metric
-- **F1** if class balance or positive-class quality matters more
-
-A good default is:
-
-- optimize **validation log loss** or **AUROC**
-- report accuracy as a secondary metric
-
-### Example mapping from original repo to Titanic
-
-| Original autoresearch concept | Titanic adaptation |
+| Original autoresearch concept | RKSI upside adaptation |
 |---|---|
-| `val_bpb` | `val_logloss` or `val_auroc` |
-| GPT architecture | MLP / logistic regression / boosted trees |
-| tokenization | categorical encoding + numeric preprocessing |
-| sequence dataloader | tabular batch loader |
-| next-token prediction loss | binary cross-entropy |
-| single-GPU 5-minute run | CPU or GPU short-budget classification run |
+| `val_bpb` | `val_nll` (ZIW negative log-likelihood) |
+| GPT architecture | `ZeroInflatedWeibullNet` (3-head MLP) |
+| tokenization | anchor-snapshot feature engineering |
+| sequence dataloader | `TensorDataset` from sampled anchor rows |
+| next-token prediction loss | Zero-Inflated Weibull NLL |
+| fixed 5-minute GPU run | data-build + training loop with early stopping |
 
-## A sample future-agent instruction for Titanic
+### Data sources
 
-A future `program.md` for Titanic could say:
+| File | Description |
+|---|---|
+| `data/export__rksi.csv` | Hourly RKSI observations |
+| `data/export__iansan1.csv` | IANSAN1 nearby station observations |
+| `data/export__igeumc2.csv` | IGEUMC2 nearby station observations |
+| `data/export__kma_ldps.csv` | KMA LDPS model forecasts |
 
-```md
-You are optimizing a Titanic binary classification experiment.
-Only edit `train.py`.
-Keep runs short and comparable.
-Optimize `val_logloss` (lower is better).
-Log each experiment with: hypothesis, code change, metric, and verdict.
-Prefer small changes over large rewrites.
-Do not change the train/validation split.
-Do not introduce data leakage.
-```
+### Good optimization targets
 
-## A sample `train.py` contract for Titanic
+- **Primary**: `val_nll` — NLL of the ZIW distribution on the chronological holdout.
+- **Secondary**: `val_mae` — mean absolute error of the predicted distribution mean.
+- **Secondary**: `val_zero_accuracy` — accuracy of zero vs non-zero classification.
 
-A derived `train.py` should ideally do this:
-
-1. import processed train/validation data from `prepare.py`
-2. define a classifier
-3. train under a fixed budget
-4. evaluate on validation set
-5. print a stable machine-readable result
-
-Example output:
-
-```text
-val_logloss=0.421337
-val_accuracy=0.822222
-```
-
-## Example experiment ideas an agent could try on Titanic
+### Example experiment ideas an agent could try
 
 Small, high-value edits:
 
-- add or remove dropout
-- change hidden size
-- change optimizer learning rate
-- add class weighting
-- add feature crosses such as `FamilySize`
-- encode titles from passenger names
-- change missing-value imputation strategy
-- try embedding layers for categorical columns
-- tune batch size
-- early stopping logic
+- Tune `HIDDEN_DIM`, `LEARNING_RATE`, `WEIGHT_DECAY`, `BATCH_SIZE`, `PATIENCE`.
+- Change `nn.SiLU()` to `nn.GELU()` or `nn.Tanh()`.
+- Add a `nn.Dropout(p)` layer inside the shared trunk.
+- Add a `nn.LayerNorm` after the first hidden layer.
+- Add a residual connection inside the shared trunk.
+- Engineer new features (e.g., `sin(2π × anchor_hour/24)`, `rksi_latest_temp × hours_until_close`).
+- Tune the gradient clipping value.
+- Try `CosineAnnealingLR` instead of `ReduceLROnPlateau`.
+- Increase `n_samples` for richer training data (trades prep time for coverage).
 
 These are exactly the kinds of bounded experiments this framework is good at.
+
+## A sample `program.md` instruction for this instantiation
+
+```md
+You are optimizing a Zero-Inflated Weibull regression model for RKSI temperature upside.
+Only edit `train.py`.
+Optimize `val_nll` (lower is better).
+Log each experiment with: hypothesis, code change, metric, and verdict.
+Prefer small changes over large rewrites.
+Do not change the chronological validation split.
+Do not introduce data leakage (no future information at anchor_ts).
+```
+
+## A sample `train.py` contract for this instantiation
+
+Every run must print:
+
+```text
+val_nll=1.234567
+val_mae=0.891234
+final_metric=1.234567
+```
+
+The last line (`final_metric=`) is the stable interface the autoresearch loop reads.
 
 ## What not to do
 
@@ -401,4 +379,4 @@ That same pattern can be reused for many ML problems, including Titanic, as long
 
 ## One-sentence summary for future LLMs
 
-> Treat this repo as a framework for autonomous empirical optimization of a bounded ML experiment, where the original target happens to be a small GPT trainer, but the pattern can be repurposed for tabular, vision, regression, ranking, or other machine learning tasks by replacing the model, data pipeline, and metric while preserving the loop.
+> Treat this repo as a framework for autonomous empirical optimization of a bounded ML experiment; in its current instantiation the task is probabilistic regression of daily temperature "remaining upside" at RKSI using a Zero-Inflated Weibull neural network, where `val_nll` is the single metric that drives all accept/reject decisions.
